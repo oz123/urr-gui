@@ -86,7 +86,7 @@ What each target copies (see `Makefile`):
 
 | target         | files                                        | remote locations |
 |----------------|----------------------------------------------|------------------|
-| `install-gui`  | `out/urr-gui-arm64`                          | `/usr/local/bin/urr-gui` |
+| `install-gui`  | `out/urr-gui-arm64`                          | `/etc/kvmd/user/bin/urr-gui` |
 |                | `etc/glinet/S99urr-gui`                      | `/etc/kvmd/user/scripts/S99urr-gui` |
 |                | `etc/glinet/urr-gui.env`                     | `/etc/kvmd/user/urr-gui.env` |
 | `install-mnas` | `out/mnas-amd64`                             | `/usr/local/bin/mnas-wake-and-suspend` |

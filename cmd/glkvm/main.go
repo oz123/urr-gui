@@ -253,8 +253,13 @@ func runWake() wakeResult {
 		arg = "mnasx"
 	}
 
+	args := []string{arg}
+	if hosts := os.Getenv("URR_HOSTS_FILE"); hosts != "" {
+		args = []string{"-f", hosts, arg}
+	}
+
 	// exec.Command finds the binary in PATH before running it
-	cmd := exec.Command(name, arg)
+	cmd := exec.Command(name, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

@@ -4,7 +4,7 @@
 # Deploy (matches this host's hook model, same shape as S99wireguard):
 #   /etc/kvmd/user/scripts/S99urr-gui   <- this file, executed by S99custom
 #   /etc/kvmd/user/urr-gui.env          <- config, sourced below
-#   /usr/local/bin/urr-gui              <- the binary
+#   /etc/kvmd/user/bin/urr-gui          <- the binary
 #
 # POSIX sh only - no bash. Never blocks boot; logs via logger.
 #
@@ -15,7 +15,7 @@ TAG=urr-gui
 PIDFILE=/var/run/urr-gui.pid
 CONF=/etc/kvmd/user/urr-gui.env
 LOG=/var/log/urr-gui.log
-BIN=/usr/local/bin/urr-gui
+BIN=/etc/kvmd/user/bin/urr-gui
 WAIT_SECS=5
 
 # `set -a` so vars from the env file are exported to the daemon

@@ -38,12 +38,14 @@ test:
 
 install: install-gui install-mnas
 
-# GL.iNet box (busybox): binary + S99 hook + env config
+# GL.iNet box (busybox): binary + S99 hook + env config.
+# Everything goes under /etc/kvmd/user, the only tree kept across firmware upgrades.
 install-gui: $(OUT_DIR)/urr-gui-arm64
-	scp -O $(OUT_DIR)/urr-gui-arm64 $(GUI_HOST):bin/urr-gui
+	ssh $(GUI_HOST) 'mkdir -p /etc/kvmd/user/bin'
+	scp -O $(OUT_DIR)/urr-gui-arm64 $(GUI_HOST):/etc/kvmd/user/bin/urr-gui
 	scp -O etc/glinet/S99urr-gui $(GUI_HOST):/etc/kvmd/user/scripts/S99urr-gui
 	scp -O etc/glinet/urr-gui.env  $(GUI_HOST):/etc/kvmd/user/urr-gui.env
-	ssh $(GUI_HOST) 'chmod +x ./bin/urr-gui /etc/kvmd/user/scripts/S99urr-gui'
+	ssh $(GUI_HOST) 'chmod +x /etc/kvmd/user/bin/urr-gui /etc/kvmd/user/scripts/S99urr-gui'
 
 # Gentoo box (OpenRC): binary + init script + conf (service: mnas-wake-and-suspend)
 install-mnas: $(OUT_DIR)/mnas-amd64
