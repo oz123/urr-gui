@@ -102,10 +102,48 @@ What each target copies (see `Makefile`):
 | method & path   | description |
 |-----------------|-------------|
 | `GET  /`          | Web UI. Shows current **state** + a **Suspend**/**Wake** button that flips with the state. |
-| `GET  /state`     | JSON `{"state","reason","action"}`. |
-| `POST/GET /suspend` | Proxies to `mnas` and updates local state. |
+| `GET  /state`     | JSON `{"name","state","reason","action"}` of the first host. |
+| `POST/GET /suspend` | Proxies to the first host's `mnas` and updates local state. |
 | `POST/GET /wake`      | Runs the WOL command (`URR_CMD URR_ARG`) and updates local state. |
+| `GET  /states`    | JSON array with the state of every host. |
+| `GET  /h/{name}/state` | Same as `/state`, for host `{name}`. |
+| `POST/GET /h/{name}/suspend` | Same as `/suspend`, for host `{name}`. |
+| `POST/GET /h/{name}/wake` | Same as `/wake`, for host `{name}`. |
 | `GET  /css/milligram.css` | Embedded stylesheet. |
+
+### Multiple hosts
+
+By default urr-gui controls the one host configured through the `MNAS_*`
+variables below. To control several, point `URR_GUI_HOSTS_FILE` at a JSON
+array; the UI then shows one card per host, each with its own state and
+Suspend/Wake button. The un-prefixed `/state`, `/suspend`, `/wake` keep
+working and act on the first host.
+
+```json
+[
+  {"name": "mnasx", "host": "192.168.0.150", "port": "443", "scheme": "https",
+   "path_prefix": "/wol", "token": "...", "ca_file": "/etc/kvmd/user/mnas-ca.pem"},
+  {"name": "buildbox", "host": "192.168.0.151", "token": "...",
+   "urr_arg": "buildbox-eth0"}
+]
+```
+
+| field                  | default |
+|------------------------|---------|
+| `name` (required)      | — letters, digits, `.`, `_`, `-`; unique; used in `/h/{name}/…` |
+| `host`                 | `MNAS_HOST`, else `name` |
+| `port`                 | `MNAS_PORT` |
+| `scheme`               | `MNAS_SCHEME` |
+| `path_prefix`          | `MNAS_PATH_PREFIX` |
+| `token`                | `TOKEN` |
+| `ca_file`              | `MNAS_CA_FILE` |
+| `insecure_skip_verify` | `MNAS_INSECURE_SKIP_VERIFY` |
+| `urr_arg`              | `URR_ARG`, else `name` — what `urr` is asked to wake |
+
+Omitted fields fall back to the environment variable, so shared settings
+(token, CA) can stay in `urr-gui.env`. The file may hold tokens: `chmod 600`
+it. `URR_STATE_FILE` then stores one entry per host (an old single-host
+state file is still read, into the first host).
 
 ### State machine
 
@@ -144,6 +182,7 @@ query also runs once at boot, falling back to the persisted
 | `URR_CMD`                    | `urr`                    | WOL binary, resolved via `PATH` |
 | `URR_ARG`                    | `mnasx`                  | argument for it — `urr mnasx` sends the WOL packet |
 | `URR_STATE_FILE`             | `./state.json`           | where state is persisted |
+| `URR_GUI_HOSTS_FILE`         | —                        | JSON list of hosts, see [Multiple hosts](#multiple-hosts) |
 
 Requests go to `$MNAS_SCHEME://$MNAS_HOST:$MNAS_PORT$MNAS_PATH_PREFIX/status`
 and `.../suspend` — e.g. with `MNAS_SCHEME=https`, `MNAS_PATH_PREFIX=/wol`,

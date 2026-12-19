@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,38 +21,113 @@ import (
 	"time"
 )
 
-const version = "1.0.0"
+const version = "1.1.0"
 
-// mnasBaseURL builds the base URL for the mnas service from
-// MNAS_SCHEME/MNAS_HOST/MNAS_PORT/MNAS_PATH_PREFIX, e.g.
-// "https://192.168.0.150/wol" when mnas sits behind an nginx proxy at a
-// path prefix.
-func mnasBaseURL() string {
-	scheme := os.Getenv("MNAS_SCHEME")
-	if scheme == "" {
-		scheme = "http"
-	}
-	host := os.Getenv("MNAS_HOST")
-	if host == "" {
-		host = "mnas"
-	}
-	port := os.Getenv("MNAS_PORT")
-	if port == "" {
-		port = "80"
-	}
-	prefix := strings.TrimSuffix(os.Getenv("MNAS_PATH_PREFIX"), "/")
-	return fmt.Sprintf("%s://%s:%s%s", scheme, host, port, prefix)
+// hostConfig describes one machine controlled through its own mnas and
+// WOL target. Empty fields fall back to the matching MNAS_*/TOKEN/URR_ARG
+// environment variable, so a single-host setup needs no hosts file at all.
+type hostConfig struct {
+	Name               string `json:"name"`
+	Host               string `json:"host"`
+	Port               string `json:"port"`
+	Scheme             string `json:"scheme"`
+	PathPrefix         string `json:"path_prefix"`
+	Token              string `json:"token"`
+	CAFile             string `json:"ca_file"`
+	InsecureSkipVerify *bool  `json:"insecure_skip_verify"`
+	WakeArg            string `json:"urr_arg"`
 }
 
-// mnasClient returns an http.Client configured to reach mnas, optionally
-// trusting a self-signed certificate via MNAS_CA_FILE or, as a last
-// resort, skipping verification via MNAS_INSECURE_SKIP_VERIFY.
-func mnasClient() (*http.Client, error) {
+var hostNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// resolve fills the empty fields from the environment defaults.
+func (c *hostConfig) resolve(fromFile bool) {
+	defHost := "mnas"
+	if fromFile {
+		defHost = c.Name
+	}
+	c.Host = firstNonEmpty(c.Host, os.Getenv("MNAS_HOST"), defHost)
+	if fromFile && c.Host == "" {
+		c.Host = c.Name
+	}
+	c.Port = firstNonEmpty(c.Port, os.Getenv("MNAS_PORT"), "80")
+	c.Scheme = firstNonEmpty(c.Scheme, os.Getenv("MNAS_SCHEME"), "http")
+	c.PathPrefix = strings.TrimSuffix(firstNonEmpty(c.PathPrefix, os.Getenv("MNAS_PATH_PREFIX")), "/")
+	c.Token = firstNonEmpty(c.Token, os.Getenv("TOKEN"))
+	c.CAFile = firstNonEmpty(c.CAFile, os.Getenv("MNAS_CA_FILE"))
+	c.WakeArg = firstNonEmpty(c.WakeArg, os.Getenv("URR_ARG"), c.Name)
+	if c.InsecureSkipVerify == nil {
+		v, _ := strconv.ParseBool(os.Getenv("MNAS_INSECURE_SKIP_VERIFY"))
+		c.InsecureSkipVerify = &v
+	}
+}
+
+// loadHostConfigs reads URR_GUI_HOSTS_FILE (a JSON array of hostConfig). If
+// it is unset, the legacy single-host environment configuration is used.
+func loadHostConfigs() ([]hostConfig, error) {
+	path := os.Getenv("URR_GUI_HOSTS_FILE")
+	if path == "" {
+		c := hostConfig{Name: "default", WakeArg: envOr("URR_ARG", "mnasx")}
+		c.resolve(false)
+		return []hostConfig{c}, nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read URR_GUI_HOSTS_FILE: %w", err)
+	}
+	var cfgs []hostConfig
+	if err := json.Unmarshal(b, &cfgs); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	if len(cfgs) == 0 {
+		return nil, fmt.Errorf("%s: no hosts defined", path)
+	}
+	seen := map[string]bool{}
+	for i := range cfgs {
+		c := &cfgs[i]
+		if !hostNameRe.MatchString(c.Name) {
+			return nil, fmt.Errorf("%s: invalid host name %q (use letters, digits, . _ -)", path, c.Name)
+		}
+		if seen[c.Name] {
+			return nil, fmt.Errorf("%s: duplicate host name %q", path, c.Name)
+		}
+		seen[c.Name] = true
+		c.resolve(true)
+	}
+	return cfgs, nil
+}
+
+// baseURL builds the base URL of the host's mnas service, e.g.
+// "https://192.168.0.150/wol" when mnas sits behind an nginx proxy at a
+// path prefix.
+func (c *hostConfig) baseURL() string {
+	return fmt.Sprintf("%s://%s:%s%s", c.Scheme, c.Host, c.Port, c.PathPrefix)
+}
+
+// client returns an http.Client configured to reach mnas, optionally
+// trusting a self-signed certificate via ca_file or, as a last resort,
+// skipping verification via insecure_skip_verify.
+func (c *hostConfig) client() (*http.Client, error) {
 	client := &http.Client{Timeout: 30 * time.Second}
 
-	insecure, _ := strconv.ParseBool(os.Getenv("MNAS_INSECURE_SKIP_VERIFY"))
-	caFile := os.Getenv("MNAS_CA_FILE")
-	if !insecure && caFile == "" {
+	insecure := *c.InsecureSkipVerify
+	if !insecure && c.CAFile == "" {
 		return client, nil
 	}
 
@@ -59,13 +135,13 @@ func mnasClient() (*http.Client, error) {
 	if insecure {
 		tlsConfig.InsecureSkipVerify = true
 	} else {
-		pem, err := os.ReadFile(caFile)
+		pem, err := os.ReadFile(c.CAFile)
 		if err != nil {
-			return nil, fmt.Errorf("read MNAS_CA_FILE: %w", err)
+			return nil, fmt.Errorf("read CA file: %w", err)
 		}
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("MNAS_CA_FILE %s: no certificates found", caFile)
+			return nil, fmt.Errorf("CA file %s: no certificates found", c.CAFile)
 		}
 		tlsConfig.RootCAs = pool
 	}
@@ -104,9 +180,29 @@ type stateSnapshot struct {
 	At     string `json:"at"`
 }
 
-func saveState(m *machine) {
-	s, reason := m.Get()
-	b, _ := json.Marshal(stateSnapshot{State: s, Reason: reason, At: time.Now().UTC().Format(time.RFC3339)})
+// stateDoc is the persisted file: one snapshot per host. The pre-multi-host
+// format (a bare snapshot at the top level) is still read, into the first
+// host.
+type stateDoc struct {
+	Hosts map[string]stateSnapshot `json:"hosts"`
+	stateSnapshot
+}
+
+var saveMu sync.Mutex
+
+// saveState persists every host's state to the state file.
+func saveState() {
+	saveMu.Lock()
+	defer saveMu.Unlock()
+	doc := struct {
+		Hosts map[string]stateSnapshot `json:"hosts"`
+	}{Hosts: map[string]stateSnapshot{}}
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, h := range hosts {
+		s, reason := h.Get()
+		doc.Hosts[h.Name] = stateSnapshot{State: s, Reason: reason, At: now}
+	}
+	b, _ := json.Marshal(doc)
 	f := stateFile()
 	if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
 		log.Printf("persist state: mkdir: %v", err)
@@ -117,32 +213,32 @@ func saveState(m *machine) {
 	}
 }
 
-func loadState(m *machine) bool {
-	b, err := os.ReadFile(stateFile())
-	if err != nil {
+// loadState restores the persisted state of the hosts named in snaps, and
+// reports whether it restored anything.
+func loadState(h *host, doc *stateDoc, first bool) bool {
+	snap, ok := doc.Hosts[h.Name]
+	if !ok && first && doc.State.valid() && doc.State != "" {
+		snap, ok = doc.stateSnapshot, true
+	}
+	if !ok || !snap.State.valid() {
 		return false
 	}
-	var f stateSnapshot
-	if json.Unmarshal(b, &f) != nil || !f.State.valid() {
-		return false
-	}
-	m.Set(f.State, f.Reason+" (restored from file)")
+	h.Set(snap.State, snap.Reason+" (restored from file)")
 	return true
 }
 
-// queryMnasStatus asks the mnas service for the current power state of the
-// machine it controls ("awake" | "suspended" in the response body).
-func queryMnasStatus() (State, error) {
-	statusURL := mnasBaseURL() + "/status"
-	req, err := http.NewRequest(http.MethodGet, statusURL, nil)
+// queryMnasStatus asks the host's mnas service for the current power state
+// of the machine it controls ("awake" | "suspended" in the response body).
+func (h *host) queryMnasStatus() (State, error) {
+	req, err := http.NewRequest(http.MethodGet, h.baseURL()+"/status", nil)
 	if err != nil {
 		return StateUnknown, err
 	}
-	if v := os.Getenv("TOKEN"); v != "" {
-		req.Header.Set("Authorization", "Bearer "+v)
+	if h.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+h.Token)
 	}
 
-	client, err := mnasClient()
+	client, err := h.client()
 	if err != nil {
 		return StateUnknown, err
 	}
@@ -178,17 +274,33 @@ func (m *machine) Get() (State, string) {
 	return m.state, m.reason
 }
 
-func (m *machine) Set(s State, reason string) {
-	m.mu.Lock()
-	if m.state != s {
-		log.Printf("state: %s -> %s (%s)", m.state, s, reason)
-	}
-	m.state, m.reason = s, reason
-	m.mu.Unlock()
-	saveState(m)
+// host is one controlled machine: its configuration plus its own state.
+type host struct {
+	hostConfig
+	machine
 }
 
-var current = &machine{state: StateUnknown, reason: "not set"}
+func (h *host) Set(s State, reason string) {
+	h.mu.Lock()
+	if h.state != s {
+		log.Printf("state[%s]: %s -> %s (%s)", h.Name, h.state, s, reason)
+	}
+	h.state, h.reason = s, reason
+	h.mu.Unlock()
+	saveState()
+}
+
+// hosts is fixed after startup, so it is read without locking.
+var hosts []*host
+
+func findHost(name string) *host {
+	for _, h := range hosts {
+		if h.Name == name {
+			return h
+		}
+	}
+	return nil
+}
 
 type ButtonInfo struct {
 	Label     string
@@ -196,30 +308,55 @@ type ButtonInfo struct {
 	Suspended bool
 }
 
-func (s State) button() ButtonInfo {
+func (s State) button(name string) ButtonInfo {
+	prefix := "/h/" + name
 	if s == StateSuspended {
-		return ButtonInfo{Label: "Wake", Href: "/wake", Suspended: true}
+		return ButtonInfo{Label: "Wake", Href: prefix + "/wake", Suspended: true}
 	}
-	return ButtonInfo{Label: "Suspend", Href: "/suspend"}
+	return ButtonInfo{Label: "Suspend", Href: prefix + "/suspend"}
+}
+
+type hostView struct {
+	Name   string
+	State  string
+	Reason string
+	Btn    ButtonInfo
 }
 
 type pageInfo struct {
-	State   string
-	Reason  string
-	Btn     ButtonInfo
+	Hosts   []hostView
 	Version string
 }
 
 var pageTmpl = template.Must(template.ParseFS(templates, "templates/index.html"))
 
-// refreshState re-queries mnas for its live status and updates the cached
-// state from it. mnas can only answer while the machine is actually
+// refreshState re-queries mnas for the host's live status and updates the
+// cached state from it. mnas can only answer while the machine is actually
 // running, so when it's unreachable we leave the cache untouched instead
 // of guessing - that's the expected signature of the machine being asleep.
-func refreshState() {
-	if s, err := queryMnasStatus(); err == nil {
-		current.Set(s, "queried from mnas")
+func (h *host) refreshState() {
+	if s, err := h.queryMnasStatus(); err == nil {
+		h.Set(s, "queried from mnas")
 	}
+}
+
+// refreshAll refreshes every host concurrently, so one unreachable
+// (sleeping) host does not delay the others.
+func refreshAll() {
+	var wg sync.WaitGroup
+	for _, h := range hosts {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h.refreshState()
+		}()
+	}
+	wg.Wait()
+}
+
+func (h *host) view() hostView {
+	s, reason := h.Get()
+	return hostView{Name: h.Name, State: string(s), Reason: reason, Btn: s.button(h.Name)}
 }
 
 func rootHandler(w http.ResponseWriter, r *http.Request) {
@@ -228,9 +365,11 @@ func rootHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	refreshState()
-	state, reason := current.Get()
-	data := pageInfo{State: string(state), Reason: reason, Btn: state.button(), Version: version}
+	refreshAll()
+	data := pageInfo{Version: version}
+	for _, h := range hosts {
+		data.Hosts = append(data.Hosts, h.view())
+	}
 	if err := pageTmpl.Execute(w, data); err != nil {
 		log.Printf("exec template: %v", err)
 	}
@@ -243,19 +382,12 @@ type wakeResult struct {
 	Error    string `json:"error,omitempty"`
 }
 
-func runWake() wakeResult {
-	name := os.Getenv("URR_CMD")
-	if name == "" {
-		name = "urr"
-	}
-	arg := os.Getenv("URR_ARG")
-	if arg == "" {
-		arg = "mnasx"
-	}
+func (h *host) runWake() wakeResult {
+	name := envOr("URR_CMD", "urr")
 
-	args := []string{arg}
-	if hosts := os.Getenv("URR_HOSTS_FILE"); hosts != "" {
-		args = []string{"-f", hosts, arg}
+	args := []string{h.WakeArg}
+	if hostsFile := os.Getenv("URR_HOSTS_FILE"); hostsFile != "" {
+		args = []string{"-f", hostsFile, h.WakeArg}
 	}
 
 	// exec.Command finds the binary in PATH before running it
@@ -276,26 +408,42 @@ func runWake() wakeResult {
 	return res
 }
 
-func suspendHandler(w http.ResponseWriter, r *http.Request) {
-	target := mnasBaseURL() + "/suspend"
+// hostHandler adapts a per-host handler to the /h/{name}/... routes,
+// answering 404 for an unknown name.
+func hostHandler(fn func(*host, http.ResponseWriter, *http.Request)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		h := findHost(r.PathValue("name"))
+		if h == nil {
+			httpError(w, http.StatusNotFound, fmt.Errorf("unknown host %q", r.PathValue("name")))
+			return
+		}
+		fn(h, w, r)
+	}
+}
 
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, target, nil)
+// defaultHandler serves the legacy un-prefixed routes for the first host.
+func defaultHandler(fn func(*host, http.ResponseWriter, *http.Request)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) { fn(hosts[0], w, r) }
+}
+
+func suspendHandler(h *host, w http.ResponseWriter, r *http.Request) {
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, h.baseURL()+"/suspend", nil)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if token := os.Getenv("TOKEN"); token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+	if h.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+h.Token)
 	}
 
-	client, err := mnasClient()
+	client, err := h.client()
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, err)
 		return
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		current.Set(StateUnknown, "mnas unreachable")
+		h.Set(StateUnknown, "mnas unreachable")
 		httpError(w, http.StatusBadGateway, err)
 		return
 	}
@@ -310,10 +458,10 @@ func suspendHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		current.Set(StateSuspended, "mnas confirmed suspend")
+		h.Set(StateSuspended, "mnas confirmed suspend")
 		w.WriteHeader(http.StatusOK)
 	} else {
-		current.Set(StateUnknown, "mnas returned "+resp.Status)
+		h.Set(StateUnknown, "mnas returned "+resp.Status)
 		w.WriteHeader(http.StatusBadGateway)
 	}
 
@@ -322,32 +470,51 @@ func suspendHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func wakeHandler(w http.ResponseWriter, r *http.Request) {
-	res := runWake()
+func wakeHandler(h *host, w http.ResponseWriter, r *http.Request) {
+	res := h.runWake()
+	// Content-Type must be set before WriteHeader.
+	w.Header().Set("Content-Type", "application/json")
 	switch {
 	case res.Error != "":
-		current.Set(StateUnknown, res.Error)
+		h.Set(StateUnknown, res.Error)
 		w.WriteHeader(http.StatusInternalServerError)
 	case res.ExitCode != 0:
-		current.Set(StateUnknown, fmt.Sprintf("urr exited with %d", res.ExitCode))
+		h.Set(StateUnknown, fmt.Sprintf("urr exited with %d", res.ExitCode))
 		w.WriteHeader(http.StatusBadGateway)
 	default:
-		current.Set(StateAwake, "wake acknowledged")
+		h.Set(StateAwake, "wake acknowledged")
 		w.WriteHeader(http.StatusOK)
 	}
-	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(res)
 }
 
-func stateHandler(w http.ResponseWriter, r *http.Request) {
-	refreshState()
-	s, reason := current.Get()
+func stateHandler(h *host, w http.ResponseWriter, r *http.Request) {
+	h.refreshState()
+	s, reason := h.Get()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{
+		"name":   h.Name,
 		"state":  string(s),
 		"reason": reason,
-		"action": s.button().Href,
+		"action": s.button(h.Name).Href,
 	})
+}
+
+// statesHandler reports every host's state as a JSON array.
+func statesHandler(w http.ResponseWriter, r *http.Request) {
+	refreshAll()
+	out := make([]map[string]string, 0, len(hosts))
+	for _, h := range hosts {
+		s, reason := h.Get()
+		out = append(out, map[string]string{
+			"name":   h.Name,
+			"state":  string(s),
+			"reason": reason,
+			"action": s.button(h.Name).Href,
+		})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 func httpError(w http.ResponseWriter, code int, err error) {
@@ -357,28 +524,40 @@ func httpError(w http.ResponseWriter, code int, err error) {
 }
 
 func main() {
-	addr := ":8080"
-	if v := os.Getenv("ADDR"); v != "" {
-		addr = v
-	}
+	addr := envOr("ADDR", ":8080")
 
-	// Startup: authoritative source is mnas; fall back to the persisted file.
-	switch s, err := queryMnasStatus(); {
-	case err == nil:
-		current.Set(s, "queried from mnas at boot")
-	default:
-		if loadState(current) {
-			log.Printf("boot: mnas unreachable (%v), restored state from %s", err, stateFile())
+	cfgs, err := loadHostConfigs()
+	if err != nil {
+		log.Fatal(err)
+	}
+	var doc stateDoc
+	haveDoc := false
+	if b, err := os.ReadFile(stateFile()); err == nil {
+		haveDoc = json.Unmarshal(b, &doc) == nil
+	}
+	for i, c := range cfgs {
+		hosts = append(hosts, &host{hostConfig: c, machine: machine{state: StateUnknown, reason: "not set"}})
+		h := hosts[i]
+		// Startup: authoritative source is mnas; fall back to the persisted file.
+		if s, err := h.queryMnasStatus(); err == nil {
+			h.Set(s, "queried from mnas at boot")
+		} else if haveDoc && loadState(h, &doc, i == 0) {
+			log.Printf("boot[%s]: mnas unreachable (%v), restored state from %s", h.Name, err, stateFile())
 		} else {
-			log.Printf("boot: mnas unreachable (%v), no persisted state, starting unknown", err)
+			log.Printf("boot[%s]: mnas unreachable (%v), no persisted state, starting unknown", h.Name, err)
 		}
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", rootHandler)
-	mux.HandleFunc("/state", stateHandler)
-	mux.HandleFunc("/suspend", suspendHandler)
-	mux.HandleFunc("/wake", wakeHandler)
+	mux.HandleFunc("/states", statesHandler)
+	mux.HandleFunc("/h/{name}/state", hostHandler(stateHandler))
+	mux.HandleFunc("/h/{name}/suspend", hostHandler(suspendHandler))
+	mux.HandleFunc("/h/{name}/wake", hostHandler(wakeHandler))
+	// Un-prefixed routes act on the first host, for single-host callers.
+	mux.HandleFunc("/state", defaultHandler(stateHandler))
+	mux.HandleFunc("/suspend", defaultHandler(suspendHandler))
+	mux.HandleFunc("/wake", defaultHandler(wakeHandler))
 	mux.HandleFunc("/css/milligram.css", func(w http.ResponseWriter, r *http.Request) {
 		b, err := staticFS.ReadFile("static/milligram.css")
 		if err != nil {
@@ -389,7 +568,6 @@ func main() {
 		_, _ = w.Write(b)
 	})
 
-	bootState, bootReason := current.Get()
-	log.Printf("urr-gui v%s listening on %s (state=%s: %s)", version, addr, bootState, bootReason)
+	log.Printf("urr-gui v%s listening on %s (%d host(s))", version, addr, len(hosts))
 	log.Fatal(http.ListenAndServe(addr, mux))
 }

@@ -7,7 +7,8 @@
   <link rel="stylesheet" href="/css/milligram.css">
   <style>
     body { min-height: 100vh; display: flex; align-items: center; justify-content: center; }
-    .card { width: 20rem; text-align: center; padding: 2rem; }
+    .card { width: 20rem; max-width: 100%; text-align: center; padding: 2rem; }
+    .host { margin-bottom: 1.5rem; }
     .reason { color: #6b6b6b; }
     .toast {
       margin-top: 0.8rem;
@@ -27,21 +28,30 @@
 <body>
   <main class="card">
     <h1>URR GUI</h1>
-    <p>
-      State: <strong>{{.State}}</strong><br>
-      <small class="reason">{{.Reason}}</small>
-    </p>
-    <a id="action-btn" class="button u-full-width {{if .Btn.Suspended}}button-primary{{else}}button-warning{{end}}"
-       href="{{.Btn.Href}}">
-      {{.Btn.Label}}
-    </a>
+    {{range .Hosts}}
+    <section class="host">
+      <h3>{{.Name}}</h3>
+      <p>
+        State: <strong>{{.State}}</strong><br>
+        <small class="reason">{{.Reason}}</small>
+      </p>
+      <a class="action-btn button u-full-width {{if .Btn.Suspended}}button-primary{{else}}button-warning{{end}}"
+         href="{{.Btn.Href}}">
+        {{.Btn.Label}}
+      </a>
+    </section>
+    {{end}}
     <div id="toast" class="toast" hidden></div>
     <footer><small>urr-gui {{.Version}}</small></footer>
   </main>
   <script>
-    document.getElementById('action-btn').addEventListener('click', function (event) {
+    document.querySelectorAll('.action-btn').forEach(function (btn) {
+      btn.addEventListener('click', onAction);
+    });
+
+    function onAction(event) {
       event.preventDefault();
-      var href = event.currentTarget.href;
+      var href = event.currentTarget.getAttribute('href');
       var toast = document.getElementById('toast');
       toast.hidden = false;
       toast.classList.remove('show', 'ok', 'err');
@@ -64,7 +74,7 @@
       }).catch(function (err) {
         showToast(toast, 'request failed: ' + err, false);
       });
-    });
+    }
 
     function showToast(toast, message, ok) {
       toast.textContent = message;
