@@ -266,6 +266,23 @@ type machine struct {
 	mu     sync.RWMutex
 	state  State
 	reason string
+	susAt  time.Time
+}
+
+// suspendGrace is how long after an accepted suspend the host is still
+// assumed to be going to sleep, even if mnas still answers.
+const suspendGrace = 20 * time.Second
+
+func (m *machine) suspendedAt() time.Time {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.susAt
+}
+
+func (m *machine) markSuspended() {
+	m.mu.Lock()
+	m.susAt = time.Now()
+	m.mu.Unlock()
 }
 
 func (m *machine) Get() (State, string) {
@@ -310,7 +327,7 @@ type ButtonInfo struct {
 
 func (s State) button(name string) ButtonInfo {
 	prefix := "/h/" + name
-	if s == StateSuspended {
+	if s == StateSuspended || s == StateUnknown {
 		return ButtonInfo{Label: "Wake", Href: prefix + "/wake", Suspended: true}
 	}
 	return ButtonInfo{Label: "Suspend", Href: prefix + "/suspend"}
@@ -332,11 +349,21 @@ var pageTmpl = template.Must(template.ParseFS(templates, "templates/index.html")
 
 // refreshState re-queries mnas for the host's live status and updates the
 // cached state from it. mnas can only answer while the machine is actually
-// running, so when it's unreachable we leave the cache untouched instead
-// of guessing - that's the expected signature of the machine being asleep.
+// running, so an unreachable mnas on a host believed awake is the
+// signature of it being asleep, and the UI should offer Wake.
 func (h *host) refreshState() {
-	if s, err := h.queryMnasStatus(); err == nil {
+	// The machine keeps answering for a few seconds after a suspend is
+	// accepted; don't let that flip the state back to awake.
+	if s, _ := h.Get(); s == StateSuspended && time.Since(h.suspendedAt()) < suspendGrace {
+		return
+	}
+	s, err := h.queryMnasStatus()
+	if err == nil {
 		h.Set(s, "queried from mnas")
+		return
+	}
+	if cur, _ := h.Get(); cur == StateAwake {
+		h.Set(StateSuspended, "mnas unreachable, assumed asleep")
 	}
 }
 
@@ -458,6 +485,7 @@ func suspendHandler(h *host, w http.ResponseWriter, r *http.Request) {
 	}
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		h.markSuspended()
 		h.Set(StateSuspended, "mnas confirmed suspend")
 		w.WriteHeader(http.StatusOK)
 	} else {

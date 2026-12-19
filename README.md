@@ -163,7 +163,10 @@ Three states, held in memory and persisted to `URR_STATE_FILE`:
 **Live resolution**: `/` and `/state` re-query `mnas` (`GET .../status`) on
 every request — it is the source of truth while it's running. If it's
 unreachable (normal when the host is actually suspended, since it's the
-sleep target), the last cached state is kept instead of guessing. The same
+sleep target), a host last seen `awake` is marked `suspended` so the UI
+offers Wake. For 20 s after an accepted suspend an `awake` answer is
+ignored, as the host takes a moment to actually go to sleep. In `unknown`
+the UI also offers Wake. The same
 query also runs once at boot, falling back to the persisted
 `URR_STATE_FILE` if `mnas` isn't reachable yet.
 
