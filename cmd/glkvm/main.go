@@ -359,7 +359,7 @@ func (h *host) refreshState() {
 	}
 	s, err := h.queryMnasStatus()
 	if err == nil {
-		h.Set(s, "queried from mnas")
+		h.Set(s, "queried from "+h.Name)
 		return
 	}
 	if cur, _ := h.Get(); cur == StateAwake {
@@ -568,7 +568,7 @@ func main() {
 		h := hosts[i]
 		// Startup: authoritative source is mnas; fall back to the persisted file.
 		if s, err := h.queryMnasStatus(); err == nil {
-			h.Set(s, "queried from mnas at boot")
+			h.Set(s, "queried from "+h.Name+" at boot")
 		} else if haveDoc && loadState(h, &doc, i == 0) {
 			log.Printf("boot[%s]: mnas unreachable (%v), restored state from %s", h.Name, err, stateFile())
 		} else {
